@@ -1,0 +1,26 @@
+
+:root {
+  color: #263745;
+  background: #f6f8fa;
+}
+
+html {
+  min-width: 320px;
+  min-height: 100%;
+  scroll-behavior: smooth;
+}
+
+body {
+  margin: 0;
+  min-width: 320px;
+  min-height: 100vh;
+}
+
+#root {
+  min-height: 100vh;
+}
+
+::selection {
+  background: #c9eae0;
+  color: #173f43;
+}

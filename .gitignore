@@ -1,28 +1,49 @@
-# Virtual environment
+# Virtual environments
 .venv/
+venv/
 
 # Python cache
 __pycache__/
 *.py[cod]
+*$py.class
+
+# Node / Frontend build & dependencies
+node_modules/
+frontend/node_modules/
+dist/
+frontend/dist/
+.vite/
 
 # Environment variables / secrets
 .env
 .env.*
+!.env.example
 
-# IDE files
+# IDE & OS files
 .vscode/
-
-# OS files
 .DS_Store
 Thumbs.db
 
 # Python build files
 build/
-dist/
 *.egg-info/
 
 # Logs
 *.log
 
-# Generated/local data
+# Backups & archives
+backups/
+*.bak
+*.zip
+main_backup.py
+main_before_frontend_integration.py
+
+# Generated/local data & caches (preserve tracked raw sample PDFs)
 data/processed/*
+!data/processed/.gitkeep
+data/raw/*.pdf
+!data/raw/academic_20regulations.pdf
+!data/raw/student_20handbook.pdf
+data/documents_registry.json
+data/*.tmp
+.cache/

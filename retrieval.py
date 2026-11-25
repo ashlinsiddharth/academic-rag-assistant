@@ -10,11 +10,15 @@ can confirm the schema instead of silently losing content.
 from __future__ import annotations
 
 import json
+import logging
+import time
 from pathlib import Path
+from threading import Lock
 from typing import Any, Iterable
 
 import faiss
-from sentence_transformers import SentenceTransformer
+
+logger = logging.getLogger("uvicorn.error")
 
 DEFAULT_MODEL = "all-MiniLM-L6-v2"
 DEFAULT_DATA_DIR = Path(__file__).resolve().parent / "data" / "processed"
@@ -85,6 +89,8 @@ def _records_from_json(payload: Any, file_path: Path) -> list[dict[str, Any]]:
             text = node[text_key]
             if text.strip():
                 record: dict[str, Any] = {"text": text}
+                if isinstance(metadata, dict):
+                    record["metadata"] = dict(metadata)
                 source = _first_value(combined, _SOURCE_KEYS)
                 page = _first_value(combined, _PAGE_KEYS)
                 chunk_id = _first_value(combined, _CHUNK_KEYS)
@@ -146,17 +152,48 @@ def load_chunks(data_dir: str | Path = DEFAULT_DATA_DIR) -> list[dict[str, Any]]
     return chunks
 
 
+_MODEL_CACHE: dict[str, Any] = {}
+_MODEL_LOCK = Lock()
+
+
+def _load_sentence_transformer(model_name: str):
+    """Load and cache SentenceTransformer once per model_name."""
+    with _MODEL_LOCK:
+        cached = _MODEL_CACHE.get(model_name)
+        if cached is not None:
+            return cached
+
+        start = time.perf_counter()
+        try:
+            from sentence_transformers import SentenceTransformer
+        except OSError as exc:
+            raise RuntimeError(
+                "Sentence Transformers / PyTorch could not be loaded on Windows "
+                f"(OS error: {exc}). If Windows Smart App Control blocked "
+                "torch_python.dll, run the backend in WSL2 (Ubuntu) or an "
+                "approved Python environment."
+            ) from exc
+
+        model = SentenceTransformer(model_name)
+        elapsed_ms = (time.perf_counter() - start) * 1000
+        logger.info("SentenceTransformer '%s' loaded in %.1f ms", model_name, elapsed_ms)
+        _MODEL_CACHE[model_name] = model
+        return model
+
+
 class FAISSRetriever:
     """Build and search a cosine-similarity FAISS index over academic chunks."""
 
     def __init__(self, model_name: str = DEFAULT_MODEL) -> None:
         self.model_name = model_name
-        self.model = SentenceTransformer(model_name)
+        self.model = _load_sentence_transformer(model_name)
         self.index: faiss.Index | None = None
         self.chunks: list[dict[str, Any]] = []
 
     def build_index(self, chunks: Iterable[str | dict[str, Any]]) -> None:
+        build_start = time.perf_counter()
         prepared: list[dict[str, Any]] = []
+        seen_texts: set[str] = set()
         for chunk in chunks:
             if isinstance(chunk, str):
                 record: dict[str, Any] = {"text": chunk}
@@ -164,11 +201,15 @@ class FAISSRetriever:
                 record = dict(chunk)
             else:
                 raise ValueError("Each chunk must be a string or a dictionary with a string 'text' field.")
-            if record["text"].strip():
+            normalized_text = " ".join(record["text"].split()).casefold()
+
+            if normalized_text and normalized_text not in seen_texts:
+                seen_texts.add(normalized_text)
                 prepared.append(record)
         if not prepared:
             raise ValueError("Provide at least one non-empty chunk.")
 
+        encode_start = time.perf_counter()
         embeddings = self.model.encode(
             [record["text"] for record in prepared],
             convert_to_numpy=True,
@@ -176,10 +217,19 @@ class FAISSRetriever:
             show_progress_bar=False,
         )
         embeddings = embeddings.astype("float32")
+        encode_ms = (time.perf_counter() - encode_start) * 1000
+
         index = faiss.IndexFlatIP(embeddings.shape[1])
         index.add(embeddings)
         self.chunks = prepared
         self.index = index
+        total_ms = (time.perf_counter() - build_start) * 1000
+        logger.info(
+            "FAISS index built: %d unique chunks (encode=%.1f ms, total=%.1f ms)",
+            len(prepared),
+            encode_ms,
+            total_ms,
+        )
 
     def search(self, question: str, top_k: int = 3) -> list[dict[str, Any]]:
         """Return actual chunk text, metadata, and cosine similarity scores."""
@@ -190,10 +240,29 @@ class FAISSRetriever:
         if top_k < 1:
             raise ValueError("top_k must be at least 1.")
 
+        total_start = time.perf_counter()
+        encode_start = time.perf_counter()
         query_vector = self.model.encode(
-            [question], convert_to_numpy=True, normalize_embeddings=True
+            [question],
+            convert_to_numpy=True,
+            normalize_embeddings=True,
+            show_progress_bar=False,
         ).astype("float32")
+        encode_ms = (time.perf_counter() - encode_start) * 1000
+
+        search_start = time.perf_counter()
         scores, indices = self.index.search(query_vector, min(top_k, len(self.chunks)))
+        search_ms = (time.perf_counter() - search_start) * 1000
+        total_ms = (time.perf_counter() - total_start) * 1000
+
+        logger.info(
+            "FAISS query retrieval: top_k=%d encode=%.1f ms search=%.2f ms total=%.1f ms",
+            top_k,
+            encode_ms,
+            search_ms,
+            total_ms,
+        )
+
         return [
             {**self.chunks[int(chunk_index)], "score": float(score)}
             for score, chunk_index in zip(scores[0], indices[0])
@@ -202,6 +271,24 @@ class FAISSRetriever:
 
 _DEFAULT_RETRIEVER: FAISSRetriever | None = None
 _DEFAULT_CACHE_KEY: tuple[str, str] | None = None
+_RETRIEVER_LOCK = Lock()
+
+
+def warmup_retriever(
+    data_dir: str | Path = DEFAULT_DATA_DIR,
+    model_name: str = DEFAULT_MODEL,
+) -> int:
+    """Load the embedding model and build the FAISS index once at startup."""
+    global _DEFAULT_RETRIEVER, _DEFAULT_CACHE_KEY
+    cache_key = (str(Path(data_dir).resolve()), model_name)
+    with _RETRIEVER_LOCK:
+        if _DEFAULT_RETRIEVER is None or _DEFAULT_CACHE_KEY != cache_key:
+            retriever = FAISSRetriever(model_name=model_name)
+            chunks = load_chunks(data_dir)
+            retriever.build_index(chunks)
+            _DEFAULT_RETRIEVER = retriever
+            _DEFAULT_CACHE_KEY = cache_key
+        return len(_DEFAULT_RETRIEVER.chunks)
 
 
 def retrieve(
@@ -210,13 +297,35 @@ def retrieve(
     data_dir: str | Path = DEFAULT_DATA_DIR,
     model_name: str = DEFAULT_MODEL,
 ) -> list[dict[str, Any]]:
-    """Convenience function for the backend; builds the default index once per process."""
+    """Search the cached FAISS index without reloading models or PDFs."""
     global _DEFAULT_RETRIEVER, _DEFAULT_CACHE_KEY
     cache_key = (str(Path(data_dir).resolve()), model_name)
-    if _DEFAULT_RETRIEVER is None or _DEFAULT_CACHE_KEY != cache_key:
-        retriever = FAISSRetriever(model_name=model_name)
-        retriever.build_index(load_chunks(data_dir))
+    with _RETRIEVER_LOCK:
+        if _DEFAULT_RETRIEVER is None or _DEFAULT_CACHE_KEY != cache_key:
+            retriever = FAISSRetriever(model_name=model_name)
+            retriever.build_index(load_chunks(data_dir))
+            _DEFAULT_RETRIEVER = retriever
+            _DEFAULT_CACHE_KEY = cache_key
+        retriever = _DEFAULT_RETRIEVER
+    return retriever.search(question, top_k=top_k)
+
+
+def refresh_retriever(
+    data_dir: str | Path = DEFAULT_DATA_DIR,
+    model_name: str = DEFAULT_MODEL,
+) -> int:
+    """Rebuild the cached FAISS index while reusing the loaded embedding model."""
+    global _DEFAULT_RETRIEVER, _DEFAULT_CACHE_KEY
+
+    cache_key = (str(Path(data_dir).resolve()), model_name)
+
+    retriever = FAISSRetriever(model_name=model_name)
+    chunks = load_chunks(data_dir)
+    retriever.build_index(chunks)
+
+    with _RETRIEVER_LOCK:
         _DEFAULT_RETRIEVER = retriever
         _DEFAULT_CACHE_KEY = cache_key
-    return _DEFAULT_RETRIEVER.search(question, top_k=top_k)
+
+    return len(retriever.chunks)
 
