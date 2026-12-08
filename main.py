@@ -22,20 +22,10 @@ logger = logging.getLogger("uvicorn.error")
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Warm up the SentenceTransformer model and FAISS index once at startup."""
-    start = time.perf_counter()
-    try:
-        chunks_count = await run_in_threadpool(warmup_retriever)
-        elapsed_ms = (time.perf_counter() - start) * 1000
-        logger.info(
-            "Startup warmup complete: %d chunks indexed in %.1f ms",
-            chunks_count,
-            elapsed_ms,
-        )
-    except FileNotFoundError:
-        logger.info("Startup warmup skipped: no processed chunks found yet.")
-    except RuntimeError as exc:
-        logger.warning("Startup ML warmup deferred/unavailable: %s", exc)
+    logger.info(
+        "Application startup complete. "
+        "ML model will load when the first retrieval request arrives."
+    )
     yield
 
 
