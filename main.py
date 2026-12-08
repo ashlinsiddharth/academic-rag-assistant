@@ -15,7 +15,7 @@ from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 from document_processing.process_document import process_document
-from retrieval import refresh_retriever, retrieve, warmup_retriever
+from retrieval import refresh_retriever, retrieve
 
 logger = logging.getLogger("uvicorn.error")
 
